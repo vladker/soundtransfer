@@ -260,6 +260,175 @@ class FrequencyModulationDecoder(SoundDecoder):
                     crc >>= 1
         return crc & 0xFFFF
 
+
+class AmplitudeModulationEncoder(SoundEncoder):
+    """Amplitude modulation encoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Use different amplitudes to represent different bits
+        self.amplitude_map = {
+            '0': 0.3,   # Low amplitude
+            '1': 0.7    # High amplitude
+        }
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+    
+    def encode(self, data: bytes, duration: float) -> List[float]:
+        """Encode data using amplitude modulation"""
+        # Add error correction first to get the actual data to transmit
+        protected_data = self.add_error_correction(data)
+        
+        # Convert protective data to bit string for transmission
+        bit_string = ''.join([f'{b:08b}' for b in protected_data])
+        bits_required = len(bit_string)
+        
+        # Get duration needed
+        required_duration = (bits_required * self.bit_duration) / duration
+        
+        if required_duration > 1:
+            scale_factor = required_duration / duration
+            # Scale duration appropriately
+            self.dur_tone = self.dur_tone / scale_factor
+            self.dur_silence = self.dur_silence / scale_factor
+            self.bit_duration = self.dur_tone + self.dur_silence
+        
+        audio_samples = []
+        
+        for bit_char in bit_string:
+            amplitude = self.amplitude_map[bit_char]  # Now bit_char is '0' or '1'  
+            t = self.dur_tone
+            num_samples = int(t * self.config.sample_rate)
+            for i in range(num_samples):
+                sample_time = i / self.config.sample_rate
+                # Use carrier frequency (e.g., 1000Hz) and modulate amplitude
+                carrier_freq = 1000.0
+                value = amplitude * math.sin(2 * math.pi * carrier_freq * sample_time)
+                audio_samples.append(value)
+            
+            # Add silence between bits
+            silence_samples = int(self.dur_silence * self.config.sample_rate)
+            audio_samples.extend([0.0] * silence_samples)
+        
+        print(f"Generated {len(audio_samples)} audio samples")
+        return audio_samples
+
+    def add_error_correction(self, data: bytes) -> bytes:
+        """Add CRC error detection to binary data"""
+        binary_data = ''.join([f'{b:08b}' for b in data])
+        # Calculate CRC parity bits
+        crc = self._calculate_crc(binary_data)
+        return data + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum"""
+        # Simple CRC calculation for binary data
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):  # Simplified CRC implementation
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+
+class AmplitudeModulationDecoder(SoundDecoder):
+    """Amplitude modulation decoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Amplitude thresholds for bit detection
+        self.thresh_low = 0.1
+        self.thresh_high = 0.6
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+    
+    def decode(self, audio_data: List[float]) -> bytes:
+        """Decode amplitude-modulated audio to binary"""
+        # Process audio in sliding windows
+        window_size = int(0.3 * self.config.sample_rate)  # duration of one bit
+        step_size = int(self.bit_duration * self.config.sample_rate)
+        
+        bits = []
+        
+        for i in range(0, len(audio_data) - window_size, step_size):
+            window = audio_data[i:i+window_size]
+            if len(window) < 10:
+                continue
+                
+            # Detect average amplitude in window
+            avg_amplitude = sum(abs(x) for x in window) / len(window)
+            
+            # Classify as low or high amplitude
+            if avg_amplitude < self.thresh_low:
+                bits.append('0')
+            elif avg_amplitude > self.thresh_high:
+                bits.append('1')
+            else:
+                # In case of noise or unclear signal, try to detect from more samples
+                # Using a more detailed approach to detect bit pattern
+                max_val = max(abs(x) for x in window)
+                if max_val < self.thresh_low:
+                    bits.append('0')
+                elif max_val > self.thresh_high:
+                    bits.append('1')
+                else:
+                    # Default to 0 if unclear
+                    bits.append('0')
+        
+        detected_bits = ''.join(bits)
+        print(f"Detected {len(detected_bits)} bits of data")
+        
+        # Clean the bits and use remove_error_correction on bytes
+        if not detected_bits:
+            return b''
+        
+        # Convert bits string to bytes
+        byte_data = bytes([int(detected_bits[i:i+8], 2) for i in range(0, len(detected_bits), 8)])
+        cleaned_data = self.remove_error_correction(byte_data)
+        
+        # Convert cleaned bytes back to bits string for extract_data
+        cleaned_bits = ''.join([f'{b:08b}' for b in cleaned_data])
+        return self.extract_data(cleaned_bits)
+    
+    def remove_error_correction(self, data: bytes) -> bytes:
+        """Verify CRC and remove checksum bits from bytes"""
+        if len(data) < 16:
+            return data
+        
+        # Extract the last 2 bytes for CRC
+        received_crc = (data[-2] << 8) | data[-1]
+        raw_data = data[:-2]
+        
+        # Recalculate CRC from the data bits
+        binary_data = ''.join([f'{b:08b}' for b in raw_data])
+        calculated_crc = self._calculate_crc(binary_data)
+        
+        if calculated_crc == received_crc:
+            return raw_data
+        else:
+            print(f"CRC verification failed - expected {calculated_crc}, got {received_crc}")
+            return raw_data  # Still return data but flag as potentially corrupted
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum (matches encoder)"""
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
 class WavFileHandler:
     """Handles WAV file operations"""
     
@@ -384,6 +553,8 @@ def create_encoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
     """Factory method for creating appropriate encoder"""
     if encoding_method == EncodingMethod.FREQ_MOD:
         return FrequencyModulationEncoder(config)
+    elif encoding_method == EncodingMethod.AMPL_MOD:
+        return AmplitudeModulationEncoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 
@@ -391,6 +562,8 @@ def create_decoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
     """Factory method for creating appropriate decoder"""
     if encoding_method == EncodingMethod.FREQ_MOD:
         return FrequencyModulationDecoder(config)
+    elif encoding_method == EncodingMethod.AMPL_MOD:
+        return AmplitudeModulationDecoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 

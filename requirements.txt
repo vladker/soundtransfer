@@ -1,0 +1,16 @@
+# SoundTransfer System Dependencies
+
+# Core Python libraries (included with Python standard library)
+# No additional core dependencies needed
+
+# Optional libraries for enhanced functionality
+numpy>=1.21.0
+scipy>=1.7.0
+pyaudio>=0.2.11
+
+# Development tools (for testing and linting)
+pytest>=6.0.0
+mypy>=0.900
+flake8>=3.8.0
+black>=21.0.0
+isort>=5.0.0

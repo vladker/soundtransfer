@@ -932,7 +932,10 @@ class WavFileHandler:
             
             for i in range(num_samples):
                 sample = frames[i*2] + (frames[i*2+1] << 8)
-                audio_data.append((sample / 32767.0) - 1.0) if sample > 32767 else (sample / 32767.0)
+                if sample > 32767:
+                    audio_data.append((sample / 32767.0) - 1.0)
+                else:
+                    audio_data.append(sample / 32767.0)
                 
             return audio_data
 

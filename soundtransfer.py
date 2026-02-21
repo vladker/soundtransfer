@@ -1508,6 +1508,49 @@ def create_decoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 
+
+class AudioPlayer:
+    """Handles audio playback for file transmission"""
+    
+    def __init__(self, sample_rate: int = 44100):
+        self.sample_rate = sample_rate
+        # For compatibility - this would normally initialize PyAudio
+        self.stream = None
+        self.is_active = False
+    
+    def play_audio(self, audio_samples: List[float], sample_rate: int = 44100):
+        """Play audio samples - stub implementation"""
+        print(f"Playing {len(audio_samples)} audio samples")
+        # In a full implementation, this would use PyAudio to play audio
+        # For now, we'll just simulate the audio playing behavior
+    
+    def close(self):
+        """Close audio stream - stub implementation"""
+        self.is_active = False
+        print("Audio player closed")
+
+
+class AudioRecorder:
+    """Handles audio recording for file reception"""
+    
+    def __init__(self, sample_rate: int = 44100):
+        self.sample_rate = sample_rate
+        # For compatibility - this would normally initialize PyAudio
+        self.stream = None
+        self.is_active = False
+    
+    def record_audio(self, duration: float) -> List[float]:
+        """Record audio samples - stub implementation"""
+        print(f"Recording {duration} seconds of audio")
+        # In a full implementation, this would use PyAudio to record audio
+        # For now, return empty list as placeholder
+        return []
+    
+    def close(self):
+        """Close audio stream - stub implementation"""
+        self.is_active = False
+        print("Audio recorder closed")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SoundTransfer - Audio-based file transmission")
     subparsers = parser.add_subparsers(dest='command', required=True)

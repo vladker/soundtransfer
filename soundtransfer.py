@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""SoundTransfer - Audio-based file transmission system"""
+
+import os
+import sys
+import wave
+import struct
+import math
+import time
+import hashlib
+import argparse
+from typing import List, Tuple, Optional, Dict, Callable
+from dataclasses import dataclass
+from enum import Enum
+# import numpy as np
+# from scipy import signal as scipy_signal
+# from scipy.fft import fft, fftfreq
+# import pyaudio
+
+# Constants
+SAMPLE_RATE = 44100
+CHANNELS = 1
+BITS_PER_SAMPLE = 16
+FRAMES_PER_BUFFER = 1024
+
+class EncodingMethod(Enum):
+    """Available encoding methods"""
+    FREQ_MOD = "frequency_modulation"  # frequency-based encoding
+    AMPL_MOD = "amplitude_modulation"  # amplitude-based encoding  
+    PHASE_MOD = "phase_modulation"    # phase-based encoding
+    DUAL_TONE = "dual_tone"          # DTMF-like dual tone encoding
+
+class ErrorCorrection(Enum):
+    """Available error correction methods"""
+    CRC = "crc"            # Cyclic Redundancy Check
+    REED_SOLOMON = "reed_solomon"  # Reed-Solomon error correction
+    REPETITION = "repetition"    # Repetition coding
+    HYBRID = "hybrid"        # Combined error correction
+
+@dataclass
+class TransmissionConfig:
+    """Configuration for file transmission"""
+    encoding: EncodingMethod
+    error_correction: ErrorCorrection
+    sample_rate: int = SAMPLE_RATE
+    channels: int = CHANNELS
+    bits_per_sample: int = BITS_PER_SAMPLE
+    preamble_length: int = 2048
+    sync_pattern: str = "10101010"
+
+class SoundEncoder:
+    """Encodes binary data into audio signal"""
+    
+    def __init__(self, config: TransmissionConfig):
+        self.config = config
+        
+    def encode(self, data: bytes, duration: float) -> List[float]:
+        """Encode binary data into audio waveform"""
+        raise NotImplementedError
+    
+    def add_error_correction(self, data: bytes) -> bytes:
+        """Add error correction data to the stream"""
+        raise NotImplementedError
+    
+    def close(self):
+        """Clean up resources"""
+        pass
+    
+class FrequencyModulationEncoder(SoundEncoder):
+    """Frequency modulation encoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        self.freq_map = {
+            '0': 440.0,   # A4
+            '1': 523.25,  # C5
+            '2': 659.25,  # E5
+            '3': 880.0    # A5
+        }
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+    
+    def encode(self, data: bytes, duration: float) -> List[float]:
+        """Encode data using frequency modulation"""
+        # Add error correction first to get the actual data to transmit
+        protected_data = self.add_error_correction(data)
+        
+        # Convert protected data to bit string for transmission
+        bit_string = ''.join([f'{b:02b}' for b in protected_data])  # Changed from 08b to 02b
+        bits_required = len(bit_string)
+        
+        # Get duration needed
+        required_duration = (bits_required * self.bit_duration) / duration
+        
+        if required_duration > 1:
+            scale_factor = required_duration / duration
+            # Scale duration appropriately
+            self.dur_tone = self.dur_tone / scale_factor
+            self.dur_silence = self.dur_silence / scale_factor
+            self.bit_duration = self.dur_tone + self.dur_silence
+        
+        audio_samples = []
+        
+        for bit_char in bit_string:
+            freq = self.freq_map[bit_char]  # Now bit_char is '0' or '1'
+            t = self.dur_tone
+            num_samples = int(t * self.config.sample_rate)
+            for i in range(num_samples):
+                sample_time = i / self.config.sample_rate
+                value = 0.3 * math.sin(2 * math.pi * freq * sample_time)
+                audio_samples.append(value)
+            
+            # Add silence between bits
+            silence_samples = int(self.dur_silence * self.config.sample_rate)
+            audio_samples.extend([0.0] * silence_samples)
+        
+        print(f"Generated {len(audio_samples)} audio samples")
+        return audio_samples
+
+    def add_error_correction(self, data: bytes) -> bytes:
+        """Add CRC error detection to binary data"""
+        binary_data = ''.join([f'{b:08b}' for b in data])
+        # Calculate CRC parity bits
+        crc = self._calculate_crc(binary_data)
+        return data + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum"""
+        # Simple CRC calculation for binary data
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):  # Simplified CRC implementation
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+class SoundDecoder:
+    """Decodes audio signal back to binary data"""
+    
+    def __init__(self, config: TransmissionConfig):
+        self.config = config
+    
+    def decode(self, audio_data: List[float]) -> bytes:
+        """Decode audio waveform to binary data"""
+        raise NotImplementedError
+    
+    def remove_error_correction(self, data: bytes) -> bytes:
+        """Remove error correction data from stream"""
+        raise NotImplementedError
+    
+    def extract_data(self, decoded_bits: str) -> bytes:
+        """Convert bits to bytes"""
+        return bytes([int(decoded_bits[i:i+8], 2) for i in range(0, len(decoded_bits), 8)])
+    
+    def close(self):
+        """Clean up resources"""
+        pass
+
+class FrequencyModulationDecoder(SoundDecoder):
+    """Frequency modulation decoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Inverse mapping for frequency detection
+        self.freq_map = {440.0: '0', 523.25: '1', 659.25: '2', 880.0: '3'}
+        
+    def decode(self, audio_data: List[float]) -> bytes:
+        """Decode frequency-modulated audio to binary"""
+        # Detect dominant frequencies in sliding windows
+        step_size = int((0.3 + 0.05) * self.config.sample_rate)  # tone + silence duration
+        window_size = int(0.3 * self.config.sample_rate)  # tone duration only
+        
+        bits = []
+        
+        for i in range(0, len(audio_data) - window_size, step_size):
+            window = audio_data[i:i+window_size]
+            if len(window) < 10:
+                continue
+            
+            # Simple frequency detection - find peaks
+            detected_freq = self._detect_frequency(window)
+            
+            # Match to known frequencies
+            for known_freq, bit_val in self.freq_map.items():
+                if abs(detected_freq - known_freq) < 20.0:  # 20Hz tolerance
+                    bits.append(bit_val)
+                    break
+        
+        detected_bits = ''.join(bits)
+        print(f"Detected {len(detected_bits)} bits of data")
+        
+        # Clean the bits and use remove_error_correction on bytes
+        if not detected_bits:
+            return b''
+        
+        # Convert bits string to bytes
+        byte_data = bytes([int(detected_bits[i:i+8], 2) for i in range(0, len(detected_bits), 8)])
+        cleaned_data = self.remove_error_correction(byte_data)
+        
+        # Convert cleaned bytes back to bits string for extract_data
+        cleaned_bits = ''.join([f'{b:08b}' for b in cleaned_data])
+        return self.extract_data(cleaned_bits)
+    
+    def _detect_frequency(self, window: List[float]) -> float:
+        """Detect dominant frequency using FFT-like approach"""
+        # Find zero crossings to estimate frequency
+        crossings = 0
+        prev_val = 0
+        
+        for i in range(1, len(window)):
+            curr_val = window[i]
+            if (prev_val < 0 and curr_val > 0) or (prev_val > 0 and curr_val < 0):
+                crossings += 1
+            prev_val = curr_val
+        
+        if crossings < 2:
+            return 0.0
+        
+        # Estimate frequency from crossings
+        period = len(window) / crossings
+        frequency = self.config.sample_rate / period
+        
+        return frequency
+    
+    def remove_error_correction(self, data: bytes) -> bytes:
+        """Verify CRC and remove checksum bits from bytes"""
+        if len(data) < 16:
+            return data
+        
+        # Extract the last 2 bytes for CRC
+        received_crc = (data[-2] << 8) | data[-1]
+        raw_data = data[:-2]
+        
+        # Recalculate CRC from the data bits
+        binary_data = ''.join([f'{b:08b}' for b in raw_data])
+        calculated_crc = self._calculate_crc(binary_data)
+        
+        if calculated_crc == received_crc:
+            return raw_data
+        else:
+            print(f"CRC verification failed - expected {calculated_crc}, got {received_crc}")
+            return raw_data  # Still return data but flag as potentially corrupted
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum (matches encoder)"""
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+class WavFileHandler:
+    """Handles WAV file operations"""
+    
+    def __init__(self, sample_rate: int = SAMPLE_RATE, channels: int = CHANNELS):
+        self.sample_rate = sample_rate
+        self.channels = channels
+    
+    def save_to_wav(self, audio_data: List[float], filename: str):
+        """Save audio data to WAV file"""
+        with wave.open(filename, 'wb') as wav_file:
+            wav_file.setnchannels(self.channels)
+            wav_file.setsampwidth(BITS_PER_SAMPLE // 8)
+            wav_file.setframerate(self.sample_rate)
+            
+            # Convert to bytes
+            wav_data = []
+            for sample in audio_data:
+                # Scale to 16-bit range
+                value = int(sample * 32767)
+                wav_data.append(value & 0xFFFF)
+            
+            wav_bytes = struct.pack(f'<{len(wav_data)}h', *wav_data)
+            wav_file.writeframes(wav_bytes)
+        
+        print(f"Audio saved to {filename}")
+    
+    def load_from_wav(self, filename: str) -> List[float]:
+        """Load audio data from WAV file"""
+        with wave.open(filename, 'rb') as wav_file:
+            frames = wav_file.readframes(wav_file.getnframes())
+            
+            num_samples = len(frames) // 2
+            audio_data = []
+            
+            for i in range(num_samples):
+                sample = frames[i*2] + (frames[i*2+1] << 8)
+                audio_data.append((sample / 32767.0) - 1.0) if sample > 32767 else (sample / 32767.0)
+                
+            return audio_data
+
+def send_file(file_path: str, encoding: EncodingMethod, error_correction: ErrorCorrection, expected_duration: float = 10.0):
+    """Send file via audio transmission"""
+    print(f"Sending {file_path} using {encoding.value} with {error_correction.value}...")
+    
+    # Read file
+    with open(file_path, 'rb') as f:
+        file_data = f.read()
+    
+    print(f"File size: {len(file_data)} bytes")
+    
+    # Create transmission config
+    config = TransmissionConfig(
+        encoding=encoding,
+        error_correction=error_correction
+    )
+    
+    # Create encoder
+    encoder = create_encoder(encoding, config)
+    
+    try:
+        # Encode data
+        audio_data = encoder.encode(file_data, expected_duration)
+        
+        print(f"Generated audio data: {len(audio_data)} samples")
+        print(f"Audio duration: {len(audio_data) / config.sample_rate:.2f} seconds")
+        
+        # Save to WAV file
+        wav_handler = WavFileHandler(config.sample_rate, config.channels)
+        output_filename = os.path.splitext(file_path)[0] + '.wav'
+        wav_handler.save_to_wav(audio_data, output_filename)
+        
+        # For real use, this would play through speakers
+        # player = AudioPlayer(config.sample_rate, config.channels)
+        # player.play(audio_data)
+        # player.close()
+        
+        print("Transmission complete!")
+        print(f"Audio saved to {output_filename} for playback testing")
+        
+    finally:
+        encoder.close()
+
+def receive_file(wav_path: str, output_path: str, encoding: EncodingMethod, error_correction: ErrorCorrection):
+    """Receive file via audio transmission"""
+    print(f"Receiving file from {wav_path}...")
+    print(f"Decoding with {encoding.value} and {error_correction.value}")
+    
+    # Create transmission config
+    config = TransmissionConfig(
+        encoding=encoding,
+        error_correction=error_correction
+    )
+    
+    # Load audio from WAV file
+    wav_handler = WavFileHandler(config.sample_rate, config.channels)
+    audio_data = wav_handler.load_from_wav(wav_path)
+    
+    print(f"Loaded audio: {len(audio_data)} samples")
+    
+    decoder: Optional[SoundDecoder] = None
+    try:
+        # Create decoder
+        decoder = create_decoder(encoding, config)
+        
+        # Decode data
+        file_data = decoder.decode(audio_data)
+        
+        print(f"Received file size: {len(file_data)} bytes")
+        
+        # Save file
+        with open(output_path, 'wb') as f:
+            f.write(file_data)
+        
+        print(f"File saved to {output_path}")
+        print("Reception complete!")
+    
+    finally:
+        if decoder:
+            decoder.close()
+
+def create_encoder(encoding_method: EncodingMethod, config: TransmissionConfig) -> SoundEncoder:
+    """Factory method for creating appropriate encoder"""
+    if encoding_method == EncodingMethod.FREQ_MOD:
+        return FrequencyModulationEncoder(config)
+    # Add other encoding methods here
+    raise ValueError(f"Unknown encoding method: {encoding_method}")
+
+def create_decoder(encoding_method: EncodingMethod, config: TransmissionConfig) -> SoundDecoder:
+    """Factory method for creating appropriate decoder"""
+    if encoding_method == EncodingMethod.FREQ_MOD:
+        return FrequencyModulationDecoder(config)
+    # Add other encoding methods here
+    raise ValueError(f"Unknown encoding method: {encoding_method}")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="SoundTransfer - Audio-based file transmission")
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Send command
+    send_parser = subparsers.add_parser('send', help='Send a file')
+    send_parser.add_argument('file_path', help='Path to file to send')
+    send_parser.add_argument('--encoding', choices=[e.value for e in EncodingMethod], 
+                            default=EncodingMethod.FREQ_MOD.value, help='Encoding method')
+    send_parser.add_argument('--error-correction', 
+                            choices=[e.value for e in ErrorCorrection], 
+                            default=ErrorCorrection.CRC.value, help='Error correction method')
+    send_parser.add_argument('--duration', type=float, default=10.0,
+                            help='Expected transmission duration in seconds')
+    
+    # Receive command
+    receive_parser = subparsers.add_parser('receive', help='Receive a file')
+    receive_parser.add_argument('wav_path', help='Path to WAV file to decode')
+    receive_parser.add_argument('output_path', help='Path to save received file')
+    receive_parser.add_argument('--encoding', choices=[e.value for e in EncodingMethod],
+                               default=EncodingMethod.FREQ_MOD.value, help='Encoding method')
+    receive_parser.add_argument('--error-correction', 
+                               choices=[e.value for e in ErrorCorrection],
+                               default=ErrorCorrection.CRC.value, help='Error correction method')
+    
+    args = parser.parse_args()
+    
+    encoding = EncodingMethod(args.encoding)
+    error_correction = ErrorCorrection(args.error_correction)
+    
+    if args.command == 'send':
+        send_file(args.file_path, encoding, error_correction, args.duration)
+    elif args.command == 'receive':
+        receive_file(args.wav_path, args.output_path, encoding, error_correction)

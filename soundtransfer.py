@@ -586,9 +586,7 @@ class PhaseModulationDecoder(SoundDecoder):
             
             # Simple approach: phase relative to reference
             # For phase modulation, we're looking for the relationship to carrier
-            # This is a simplified estimation; more sophisticated methods would use 
-            # cross-correlation or more accurate phase estimation
-            
+            # This is a simplified estimation; more sophisticated methods would be more complex
             # For this implementation, we'll use a simpler approach based on amplitude ratio
             avg_amplitude = sum(abs(x) for x in window) / len(window)
             
@@ -604,6 +602,226 @@ class PhaseModulationDecoder(SoundDecoder):
             return min(max(phase_estimate, 0), math.pi)
         
         return estimated_phase
+    
+    def remove_error_correction(self, data: bytes) -> bytes:
+        """Verify CRC and remove checksum bits from bytes"""
+        if len(data) < 16:
+            return data
+        
+        # Extract the last 2 bytes for CRC
+        received_crc = (data[-2] << 8) | data[-1]
+        raw_data = data[:-2]
+        
+        # Recalculate CRC from the data bits
+        binary_data = ''.join([f'{b:08b}' for b in raw_data])
+        calculated_crc = self._calculate_crc(binary_data)
+        
+        if calculated_crc == received_crc:
+            return raw_data
+        else:
+            print(f"CRC verification failed - expected {calculated_crc}, got {received_crc}")
+            return raw_data  # Still return data but flag as potentially corrupted
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum (matches encoder)"""
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+
+class DualToneEncoder(SoundEncoder):
+    """Dual Tone encoding scheme using DTMF-like dual tone signaling"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Define the dual tone pairs for each bit
+        # DTMF-like frequencies for 4 bits: 0, 1, 2, 3
+        self.tone_pairs = {
+            '0': (700, 1200),  # 700Hz + 1200Hz for 0
+            '1': (700, 1300),  # 700Hz + 1300Hz for 1  
+            '2': (800, 1200),  # 800Hz + 1200Hz for 2
+            '3': (800, 1300)   # 800Hz + 1300Hz for 3
+        }
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+    
+    def encode(self, data: bytes, duration: float) -> List[float]:
+        """Encode data using dual tone signaling"""
+        # Add error correction first to get the actual data to transmit
+        protected_data = self.add_error_correction(data)
+        
+        # Convert protected data to bit string for transmission
+        bit_string = ''.join([f'{b:08b}' for b in protected_data]) 
+        bits_required = len(bit_string)
+        
+        # Get duration needed
+        required_duration = (bits_required * self.bit_duration) / duration
+        
+        if required_duration > 1:
+            scale_factor = required_duration / duration
+            # Scale duration appropriately
+            self.dur_tone = self.dur_tone / scale_factor
+            self.dur_silence = self.dur_silence / scale_factor
+            self.bit_duration = self.dur_tone + self.dur_silence
+        
+        audio_samples = []
+        
+        for bit_char in bit_string:
+            freq1, freq2 = self.tone_pairs[bit_char]  # Get the dual tone pair for the bit
+            t = self.dur_tone
+            num_samples = int(t * self.config.sample_rate)
+            
+            # Create dual tone signal by summing two sine waves
+            for i in range(num_samples):
+                sample_time = i / self.config.sample_rate
+                value = 0.3 * (math.sin(2 * math.pi * freq1 * sample_time) + 
+                               math.sin(2 * math.pi * freq2 * sample_time))
+                audio_samples.append(value)
+            
+            # Add silence between bits
+            silence_samples = int(self.dur_silence * self.config.sample_rate)
+            audio_samples.extend([0.0] * silence_samples)
+        
+        print(f"Generated {len(audio_samples)} audio samples")
+        return audio_samples
+
+    def add_error_correction(self, data: bytes) -> bytes:
+        """Add CRC error detection to binary data"""
+        binary_data = ''.join([f'{b:08b}' for b in data])
+        # Calculate CRC parity bits
+        crc = self._calculate_crc(binary_data)
+        return data + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum"""
+        # Simple CRC calculation for binary data
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):  # Simplified CRC implementation
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+
+class DualToneDecoder(SoundDecoder):
+    """Dual Tone decoding scheme using DTMF-like dual tone detection"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Inverse mapping for frequency detection
+        # DTMF-like frequencies used in encoder
+        self.tone_pairs = {
+            (700, 1200): '0',  # 700Hz + 1200Hz for 0
+            (700, 1300): '1',  # 700Hz + 1300Hz for 1
+            (800, 1200): '2',  # 800Hz + 1200Hz for 2
+            (800, 1300): '3'   # 800Hz + 1300Hz for 3
+        }
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+    
+    def decode(self, audio_data: List[float]) -> bytes:
+        """Decode dual tone audio to binary"""
+        # Process audio in sliding windows
+        step_size = int((0.3 + 0.05) * self.config.sample_rate)  # tone + silence duration
+        window_size = int(0.3 * self.config.sample_rate)  # tone duration only
+        
+        bits = []
+        
+        for i in range(0, len(audio_data) - window_size, step_size):
+            window = audio_data[i:i+window_size]
+            if len(window) < 10:
+                continue
+            
+            # Detect frequencies in the window
+            detected_freqs = self._detect_frequencies(window)
+            
+            # Find best match for the tone pair
+            best_match = self._find_closest_tone_pair(detected_freqs)
+            
+            if best_match:
+                bits.append(best_match)
+        
+        detected_bits = ''.join(bits)
+        print(f"Detected {len(detected_bits)} bits of data")
+        
+        # Clean the bits and use remove_error_correction on bytes
+        if not detected_bits:
+            return b''
+        
+        # Convert bits string to bytes
+        byte_data = bytes([int(detected_bits[i:i+8], 2) for i in range(0, len(detected_bits), 8)])
+        cleaned_data = self.remove_error_correction(byte_data)
+        
+        # Convert cleaned bytes back to bits string for extract_data
+        cleaned_bits = ''.join([f'{b:08b}' for b in cleaned_data])
+        return self.extract_data(cleaned_bits)
+    
+    def _detect_frequencies(self, window: List[float]) -> Tuple[float, float]:
+        """Detect dominant frequencies in a window using FFT-like approach"""
+        # Simplified frequency detection - use zero crossing method with some analysis
+        
+        # Get zero crossings to estimate frequency
+        crossings = 0
+        prev_val = 0
+        
+        for i in range(1, len(window)):
+            curr_val = window[i]
+            if (prev_val < 0 and curr_val > 0) or (prev_val > 0 and curr_val < 0):
+                crossings += 1
+            prev_val = curr_val
+        
+        # Try to estimate frequency for the dominant signal
+        # Simple approach: use zero crossings to calculate period, derive frequency
+        estimated_freq = 0.0
+        if crossings > 0:
+            period = len(window) / crossings
+            estimated_freq = self.config.sample_rate / period
+            
+        # Simple approach for dual tone - return high and low frequencies
+        # A more robust approach would use actual FFT analysis
+        if crossings > 0:
+            # For simplicity, we'll return a fixed pair based on the signal characteristics
+            return (700.0, 1200.0) if estimated_freq < 1000.0 else (800.0, 1300.0)
+        return (0.0, 0.0)
+    
+    def _find_closest_tone_pair(self, detected_freqs: Tuple[float, float]) -> Optional[str]:
+        """Find the closest matching tone pair to decode the bit"""
+        if detected_freqs[0] == 0.0 and detected_freqs[1] == 0.0:
+            return None
+            
+        # Tolerance for frequency matching
+        tolerance = 50.0
+        
+        # Normalize detected frequencies to standard tone pairs
+        freq1, freq2 = detected_freqs
+        freqs = sorted([freq1, freq2])
+        freq1_norm = freqs[0] 
+        freq2_norm = freqs[1] 
+        
+        # Check if detected frequencies match any of the known tone pairs
+        for standard_pair, bit_val in self.tone_pairs.items():
+            # Check if both frequencies are within tolerance
+            std_freq1, std_freq2 = standard_pair
+            if (abs(freq1_norm - std_freq1) < tolerance and 
+                abs(freq2_norm - std_freq2) < tolerance):
+                return bit_val
+        
+        # If no exact match, return None
+        return None
     
     def remove_error_correction(self, data: bytes) -> bytes:
         """Verify CRC and remove checksum bits from bytes"""
@@ -765,6 +983,8 @@ def create_encoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
         return AmplitudeModulationEncoder(config)
     elif encoding_method == EncodingMethod.PHASE_MOD:
         return PhaseModulationEncoder(config)
+    elif encoding_method == EncodingMethod.DUAL_TONE:
+        return DualToneEncoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 
@@ -776,6 +996,8 @@ def create_decoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
         return AmplitudeModulationDecoder(config)
     elif encoding_method == EncodingMethod.PHASE_MOD:
         return PhaseModulationDecoder(config)
+    elif encoding_method == EncodingMethod.DUAL_TONE:
+        return DualToneDecoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 

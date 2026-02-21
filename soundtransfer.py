@@ -429,6 +429,214 @@ class AmplitudeModulationDecoder(SoundDecoder):
                     crc >>= 1
         return crc & 0xFFFF
 
+
+class PhaseModulationEncoder(SoundEncoder):
+    """Phase modulation encoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Use different phases to represent different bits
+        self.phase_map = {
+            '0': 0.0,      # No phase shift (0 degrees)
+            '1': math.pi   # 180 degree phase shift
+        }
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+        self.carrier_freq = 1000.0  # Carrier frequency for phase modulation
+    
+    def encode(self, data: bytes, duration: float) -> List[float]:
+        """Encode data using phase modulation"""
+        # Add error correction first to get the actual data to transmit
+        protected_data = self.add_error_correction(data)
+        
+        # Convert protected data to bit string for transmission
+        bit_string = ''.join([f'{b:08b}' for b in protected_data])
+        bits_required = len(bit_string)
+        
+        # Get duration needed
+        required_duration = (bits_required * self.bit_duration) / duration
+        
+        if required_duration > 1:
+            scale_factor = required_duration / duration
+            # Scale duration appropriately
+            self.dur_tone = self.dur_tone / scale_factor
+            self.dur_silence = self.dur_silence / scale_factor
+            self.bit_duration = self.dur_tone + self.dur_silence
+        
+        audio_samples = []
+        
+        for bit_char in bit_string:
+            phase_shift = self.phase_map[bit_char]  # Now bit_char is '0' or '1'
+            t = self.dur_tone
+            num_samples = int(t * self.config.sample_rate)
+            for i in range(num_samples):
+                sample_time = i / self.config.sample_rate
+                # Use carrier frequency and modulate phase
+                value = 0.3 * math.sin(2 * math.pi * self.carrier_freq * sample_time + phase_shift)
+                audio_samples.append(value)
+            
+            # Add silence between bits
+            silence_samples = int(self.dur_silence * self.config.sample_rate)
+            audio_samples.extend([0.0] * silence_samples)
+        
+        print(f"Generated {len(audio_samples)} audio samples")
+        return audio_samples
+
+    def add_error_correction(self, data: bytes) -> bytes:
+        """Add CRC error detection to binary data"""
+        binary_data = ''.join([f'{b:08b}' for b in data])
+        # Calculate CRC parity bits
+        crc = self._calculate_crc(binary_data)
+        return data + bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+
+
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum"""
+        # Simple CRC calculation for binary data
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):  # Simplified CRC implementation
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
+
+class PhaseModulationDecoder(SoundDecoder):
+    """Phase modulation decoding scheme"""
+    
+    def __init__(self, config: TransmissionConfig):
+        super().__init__(config)
+        # Phase thresholds for bit detection
+        self.thresh_phase = math.pi / 2  # 90 degrees threshold
+        self.dur_silence = 0.05
+        self.dur_tone = 0.3
+        self.bit_duration = self.dur_tone + self.dur_silence
+        self.carrier_freq = 1000.0  # Same carrier frequency
+    
+    def decode(self, audio_data: List[float]) -> bytes:
+        """Decode phase-modulated audio to binary"""
+        # Process audio in sliding windows
+        window_size = int(0.3 * self.config.sample_rate)  # duration of one bit
+        step_size = int(self.bit_duration * self.config.sample_rate)
+        
+        bits = []
+        
+        for i in range(0, len(audio_data) - window_size, step_size):
+            window = audio_data[i:i+window_size]
+            if len(window) < 10:
+                continue
+                
+            # Estimate phase shift in window
+            phase_shift = self._estimate_phase(window)
+            
+            # Classify phase shift to determine bit
+            if phase_shift < self.thresh_phase:
+                bits.append('0')
+            else:
+                bits.append('1')
+        
+        detected_bits = ''.join(bits)
+        print(f"Detected {len(detected_bits)} bits of data")
+        
+        # Clean the bits and use remove_error_correction on bytes
+        if not detected_bits:
+            return b''
+        
+        # Convert bits string to bytes
+        byte_data = bytes([int(detected_bits[i:i+8], 2) for i in range(0, len(detected_bits), 8)])
+        cleaned_data = self.remove_error_correction(byte_data)
+        
+        # Convert cleaned bytes back to bits string for extract_data
+        cleaned_bits = ''.join([f'{b:08b}' for b in cleaned_data])
+        return self.extract_data(cleaned_bits)
+    
+    def _estimate_phase(self, window: List[float]) -> float:
+        """Estimate phase shift by analyzing waveform characteristics"""
+        # Simple approach: use the phase estimation based on zero-crossings
+        # For better accuracy, use more sophisticated phase measurement 
+        if len(window) < 2:
+            return 0.0
+        
+        # Count zero crossings
+        crossings = 0
+        prev_val = window[0]
+        
+        for i in range(1, len(window)):
+            curr_val = window[i]
+            if (prev_val < 0 and curr_val > 0) or (prev_val > 0 and curr_val < 0):
+                crossings += 1
+            prev_val = curr_val
+        
+        if crossings < 1:
+            return 0.0
+            
+        # Estimate the approximate phase by counting periods
+        period_count = len(window) / crossings if crossings > 0 else 1
+        estimated_phase = 2 * math.pi * (period_count - 1) / period_count
+        
+        # If we have a more accurate approach using first and last samples, use it
+        if len(window) > 2:
+            first_val = window[0] 
+            last_val = window[-1]
+            
+            # Simple approach: phase relative to reference
+            # For phase modulation, we're looking for the relationship to carrier
+            # This is a simplified estimation; more sophisticated methods would use 
+            # cross-correlation or more accurate phase estimation
+            
+            # For this implementation, we'll use a simpler approach based on amplitude ratio
+            avg_amplitude = sum(abs(x) for x in window) / len(window)
+            
+            # Calculate a more representative phase
+            if abs(avg_amplitude) < 0.01:
+                return 0.0
+            
+            # Try to derive phase estimate from the relationship between first and last sample
+            # This is a very simplified approach - in a real implementation this would be more complex
+            phase_estimate = abs(last_val - first_val) / (2.0 * avg_amplitude) if avg_amplitude > 0 else 0.0
+            
+            # Return phase estimate bounded to [0, pi]
+            return min(max(phase_estimate, 0), math.pi)
+        
+        return estimated_phase
+    
+    def remove_error_correction(self, data: bytes) -> bytes:
+        """Verify CRC and remove checksum bits from bytes"""
+        if len(data) < 16:
+            return data
+        
+        # Extract the last 2 bytes for CRC
+        received_crc = (data[-2] << 8) | data[-1]
+        raw_data = data[:-2]
+        
+        # Recalculate CRC from the data bits
+        binary_data = ''.join([f'{b:08b}' for b in raw_data])
+        calculated_crc = self._calculate_crc(binary_data)
+        
+        if calculated_crc == received_crc:
+            return raw_data
+        else:
+            print(f"CRC verification failed - expected {calculated_crc}, got {received_crc}")
+            return raw_data  # Still return data but flag as potentially corrupted
+    
+    def _calculate_crc(self, binary_data: str) -> int:
+        """Calculate CRC checksum (matches encoder)"""
+        crc = 0xFFFF
+        for bit in binary_data:
+            crc ^= int(bit)
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc >>= 1
+                    crc ^= 0xA001
+                else:
+                    crc >>= 1
+        return crc & 0xFFFF
+
 class WavFileHandler:
     """Handles WAV file operations"""
     
@@ -555,6 +763,8 @@ def create_encoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
         return FrequencyModulationEncoder(config)
     elif encoding_method == EncodingMethod.AMPL_MOD:
         return AmplitudeModulationEncoder(config)
+    elif encoding_method == EncodingMethod.PHASE_MOD:
+        return PhaseModulationEncoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 
@@ -564,6 +774,8 @@ def create_decoder(encoding_method: EncodingMethod, config: TransmissionConfig) 
         return FrequencyModulationDecoder(config)
     elif encoding_method == EncodingMethod.AMPL_MOD:
         return AmplitudeModulationDecoder(config)
+    elif encoding_method == EncodingMethod.PHASE_MOD:
+        return PhaseModulationDecoder(config)
     # Add other encoding methods here
     raise ValueError(f"Unknown encoding method: {encoding_method}")
 

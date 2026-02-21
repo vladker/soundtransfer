@@ -760,6 +760,13 @@ class DualToneDecoder(SoundDecoder):
             (852, 1209): '8', (852, 1336): '9', (852, 1477): 'A', (852, 1633): 'B',
             (941, 1209): 'C', (941, 1336): 'D', (941, 1477): 'E', (941, 1633): 'F'
         }
+        # Define tone pairs for lookup
+        self.tone_pairs = {
+            (697, 1209): '0', (697, 1336): '1', (697, 1477): '2', (697, 1633): '3',
+            (770, 1209): '4', (770, 1336): '5', (770, 1477): '6', (770, 1633): '7',
+            (852, 1209): '8', (852, 1336): '9', (852, 1477): 'A', (852, 1633): 'B',
+            (941, 1209): 'C', (941, 1336): 'D', (941, 1477): 'E', (941, 1633): 'F'
+        }
         
     def decode(self, audio_data: List[float]) -> bytes:
         """Decode dual-tone audio to binary"""
@@ -929,7 +936,7 @@ class WavFileHandler:
                 
             return audio_data
 
-def send_file(file_path: str, encoding: EncodingMethod, error_correction: ErrorCorrection, expected_duration: float = 10.0):
+def send_file(file_path: str, encoding: EncodingMethod = EncodingMethod.FREQ_MOD, error_correction: ErrorCorrection = ErrorCorrection.CRC, expected_duration: float = 10.0):
     """Send file via audio transmission"""
     print(f"Sending {file_path} using {encoding.value} with {error_correction.value}...")
     
@@ -1607,6 +1614,6 @@ if __name__ == "__main__":
     error_correction = ErrorCorrection(args.error_correction)
     
     if args.command == 'send':
-        send_file(args.file_path, encoding, error_correction, args.duration)
+        send_file(args.file_path)
     elif args.command == 'receive':
         receive_file(args.wav_path, args.output_path, encoding, error_correction)

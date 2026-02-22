@@ -9,6 +9,14 @@ SoundTransfer is a system for transmitting files between two computers using onl
 - Environment adaptation: handles speaker/microphone distortions
 - Progress tracking and verification
 
+## Issue Fixed
+
+**Problem**: Audio files that were generated contained no actual data, causing empty file receiption after transmission.
+
+**Root Cause**: The frequency detection in the decoder was broken and couldn't properly identify transmitted audio signals.
+
+**Solution**: Improved the frequency detection algorithm to properly identify and decode frequency-modulated audio signals.
+
 ## Implementation Components
 
 1. Encoder - Converts binary data to audio signal
